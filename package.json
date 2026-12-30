@@ -1,0 +1,21 @@
+{
+  "name": "cx-discord",
+  "version": "0.1.0",
+  "description": "Discord store, consent bot, HTTP API, hosted MCP server, and cx-runtime plugin.",
+  "type": "module",
+  "module": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./plugin": "./src/plugin.ts",
+    "./wire": "./src/wire.ts",
+    "./snowflake": "./src/snowflake.ts",
+    "./store": "./src/store.ts",
+    "./permissions": "./src/permissions.ts",
+    "./reading": "./src/reading.ts",
+    "./compose": "./src/later/compose.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  }
+}

@@ -1,0 +1,58 @@
+schema = "discord-bot/v1"
+
+[bot]
+application_id = "100000000000000001"
+# Secrets are referenced by env var (*_env) or file path (*_file), never inline.
+bot_token_env = "DISCORD_BOT_TOKEN"
+public_key_env = "DISCORD_PUBLIC_KEY"
+client_secret_env = "DISCORD_CLIENT_SECRET"
+contact = "operator@example.org"
+source_url = "https://github.com/example/cx-discord"
+trial_days = 0
+
+[storage]
+path = "./data/discord.db"
+# Expires withdrawal logs/records on shared servers and former-reader links after departure.
+# Active opt-out choices in opt-out mode never expire; message history has no automatic age limit.
+retention_days = 60
+
+[server]
+listen = "127.0.0.1:8787"
+public_url = "https://bot.example.org"
+
+[gateway]
+enabled = true
+reconcile_on_connect = true
+reconcile_history_limit = 200
+hourly_maintenance = true
+
+# Shared server: zero reads before manager confirms channels; strict per-member opt-in; immediate erasure on delete.
+[[guilds]]
+id = "200000000000000001"
+name = "Friends Studio"
+policy = "shared"
+delete_policy = "erase"
+channels = "all"
+
+# Open two-person server: zero-delay live read-through, channel permissions still enforced; hide deletes from model context.
+[[guilds]]
+id = "200000000000000003"
+name = "Two-Person Workbench"
+policy = "open"
+delete_policy = "hide"
+channels = "all"
+
+# Community opt-out server: channel permissions baseline, members included by default, self & admin /opt-out supported.
+[[guilds]]
+id = "200000000000000004"
+name = "Community Guild"
+policy = "opt-out"
+delete_policy = "mark"
+channels = "all"
+
+# Personal server: inherent access declared in one line of the manifest.
+[[guilds]]
+id = "200000000000000002"
+name = "Personal Notebook"
+policy = "personal"
+channels = ["300000000000000001", "300000000000000002"]
