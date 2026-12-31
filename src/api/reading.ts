@@ -545,13 +545,14 @@ export class PrivacyReader {
 		channelId: Snowflake,
 		messageId: Snowflake,
 		attachmentId: Snowflake,
-		opts: { rangeHeader?: string | null; fetchBytes?: boolean; refresh?: boolean } = {},
+		opts: { rangeHeader?: string | null; fetchBytes?: boolean; refresh?: boolean; skipIfLargerThanBytes?: number } = {},
 	): Promise<{
 		attachment: ProjectedAttachment;
 		message: ProjectedMessage;
 		channel: ProjectedChannel;
 		guildName: string;
 		media: FetchedMediaBytes | null;
+		tooLargeBytes?: number;
 	}> {
 		const opened = await this.openMessage(caller, channelId, messageId);
 		if (opened.message.redacted || opened.message.deleted) {
@@ -561,7 +562,21 @@ export class PrivacyReader {
 		if (!att) throw new ApiError(404, "not_found", "Attachment not found on message");
 		if (!att.url) throw new ApiError(404, "not_found", "Attachment has no retrievable URL");
 
+		const skipLimit = opts.skipIfLargerThanBytes;
+		const isImage = isImageContentType(att.content_type, att.filename);
+		if (opts.fetchBytes !== false && skipLimit !== undefined && !isImage && att.size !== undefined && att.size > skipLimit) {
+			return {
+				attachment: att,
+				message: opened.message,
+				channel: opened.channel,
+				guildName: opened.guildName,
+				media: null,
+				tooLargeBytes: att.size,
+			};
+		}
+
 		let media: FetchedMediaBytes | null = null;
+		let tooLargeBytes: number | undefined;
 		if (opts.fetchBytes !== false) {
 			const beforeSeq = this.control.consentSequence(opened.message.guild_id);
 			try {
@@ -573,11 +588,25 @@ export class PrivacyReader {
 					contentType: att.content_type,
 					rawUrl: att.url,
 					rangeHeader: opts.rangeHeader,
+					maxBytes: skipLimit !== undefined && !isImage ? skipLimit : undefined,
 					refresh: opts.refresh,
 					canCache: () => this.core.hasLiveAttachment(channelId, messageId, attachmentId),
 				});
 			} catch (err) {
-				throw new ApiError(502, "media_fetch_failed", err instanceof Error ? err.message : String(err));
+				const msg = err instanceof Error ? err.message : String(err);
+				if (skipLimit !== undefined && !isImage && msg.includes("exceeds maximum size")) {
+					const m = /\((\d+)\s*>\s*\d+\s*bytes\)/.exec(msg);
+					tooLargeBytes = m ? Number(m[1]) : (att.size ?? skipLimit + 1);
+					return {
+						attachment: att,
+						message: opened.message,
+						channel: opened.channel,
+						guildName: opened.guildName,
+						media: null,
+						tooLargeBytes,
+					};
+				}
+				throw new ApiError(502, "media_fetch_failed", msg);
 			}
 			// Re-verify live access & attachment survival right before delivering binary media bytes
 			try {
@@ -878,14 +907,17 @@ export class PrivacyReader {
 	async openRef(
 		caller: CallerScope,
 		ref: string,
-		opts: { before?: Snowflake; after?: Snowflake; around?: Snowflake; limit?: number; includeEdits?: boolean } = {},
+		opts: { before?: Snowflake; after?: Snowflake; around?: Snowflake; limit?: number; includeEdits?: boolean; fetchBytes?: boolean; skipIfLargerThanBytes?: number } = {},
 	) {
 		const parsed = parseDiscordRef(ref.trim());
 		if (!parsed) throw new ApiError(400, "invalid_param", `Unrecognized Discord ref or URL: ${ref}`);
 		if (parsed.kind === "attachment") {
 			return {
 				kind: "attachment" as const,
-				data: await this.openAttachment(caller, parsed.channelId.toString(), parsed.messageId.toString(), parsed.attachmentId.toString()),
+				data: await this.openAttachment(caller, parsed.channelId.toString(), parsed.messageId.toString(), parsed.attachmentId.toString(), {
+					fetchBytes: opts.fetchBytes,
+					skipIfLargerThanBytes: opts.skipIfLargerThanBytes,
+				}),
 			};
 		}
 		if (parsed.kind === "embed-media") {

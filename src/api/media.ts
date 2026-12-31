@@ -160,6 +160,35 @@ export interface McpImageContent {
 	mimeType: string;
 }
 
+export interface McpAudioContent {
+	type: "audio";
+	data: string;
+	mimeType: string;
+}
+
+export interface McpEmbeddedResourceContent {
+	type: "resource";
+	resource: {
+		uri: string;
+		mimeType: string;
+		blob: string;
+	};
+}
+
+export interface McpResourceLinkContent {
+	type: "resource_link";
+	uri: string;
+	name: string;
+	mimeType?: string;
+	description?: string;
+}
+
+export type McpMediaContent =
+	| McpImageContent
+	| McpAudioContent
+	| McpEmbeddedResourceContent
+	| McpResourceLinkContent;
+
 export interface FetchedMediaBytes {
 	bytes: Uint8Array;
 	contentType: string;
@@ -196,6 +225,9 @@ const DISCORD_JUMP_URL_RE = /^https?:\/\/(?:(?:www|canary|ptb)\.)?discord(?:app)
 
 const MCP_SUPPORTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_INLINE_IMAGE_BYTES = 6 * 1024 * 1024;
+export const MAX_INLINE_AUDIO_BYTES = 12 * 1024 * 1024;
+export const MAX_INLINE_VIDEO_BYTES = 12 * 1024 * 1024;
+export const MAX_INLINE_MESSAGE_MEDIA_BYTES = 16 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 24 * 1024 * 1024;
 const MAX_HTML_PROBE_BYTES = 512 * 1024;
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
@@ -248,10 +280,13 @@ export function normalizeMimeType(raw: string | null | undefined, filename?: str
 	if (name.endsWith(".mp4") || name.endsWith(".m4v")) return "video/mp4";
 	if (name.endsWith(".mov")) return "video/quicktime";
 	if (name.endsWith(".webm")) return "video/webm";
+	if (name.endsWith(".mkv")) return "video/x-matroska";
 	if (name.endsWith(".mp3")) return "audio/mpeg";
 	if (name.endsWith(".m4a")) return "audio/mp4";
 	if (name.endsWith(".ogg") || name.endsWith(".opus")) return "audio/ogg";
 	if (name.endsWith(".wav")) return "audio/wav";
+	if (name.endsWith(".flac")) return "audio/flac";
+	if (name.endsWith(".aac")) return "audio/aac";
 	return base || "application/octet-stream";
 }
 
@@ -1179,6 +1214,43 @@ export class DiscordMediaResolver {
 			type: "image",
 			data: Buffer.from(transcoded).toString("base64"),
 			mimeType: "image/jpeg",
+		};
+	}
+
+	/** Converts fetched audio bytes into a native MCP AudioContent block losslessly (no transcription). */
+	toMcpAudioBlock(bytes: Uint8Array, contentType: string, filename?: string): McpAudioContent | null {
+		if (bytes.byteLength === 0 || bytes.byteLength > MAX_INLINE_AUDIO_BYTES) return null;
+		const mime = normalizeMimeType(contentType, filename);
+		if (!mime.startsWith("audio/")) return null;
+		return {
+			type: "audio",
+			data: Buffer.from(bytes).toString("base64"),
+			mimeType: mime,
+		};
+	}
+
+	/** Converts fetched video bytes into a native MCP binary EmbeddedResource block losslessly (no description). */
+	toMcpVideoResourceBlock(uri: string, bytes: Uint8Array, contentType: string, filename?: string): McpEmbeddedResourceContent | null {
+		if (bytes.byteLength === 0 || bytes.byteLength > MAX_INLINE_VIDEO_BYTES) return null;
+		const mime = normalizeMimeType(contentType, filename);
+		if (!mime.startsWith("video/")) return null;
+		return {
+			type: "resource",
+			resource: {
+				uri,
+				mimeType: mime,
+				blob: Buffer.from(bytes).toString("base64"),
+			},
+		};
+	}
+
+	toMcpResourceLink(opts: { uri: string; name: string; mimeType?: string; description?: string }): McpResourceLinkContent {
+		return {
+			type: "resource_link",
+			uri: opts.uri,
+			name: opts.name,
+			...(opts.mimeType ? { mimeType: opts.mimeType } : {}),
+			...(opts.description ? { description: opts.description } : {}),
 		};
 	}
 }

@@ -22,7 +22,7 @@ bun run src/bot/cli.ts run --config bot.toml
 
 Invite the bot using the URL printed by `setup`, then set Discord's Interactions Endpoint URL to `https://bot.example.org/discord/interactions` and OAuth2 Redirect to `https://bot.example.org/signin/callback`.
 
-Connect MCP clients to `https://bot.example.org/mcp` (OAuth 2.1 or a key from `/key`, `/signin`, or `cli.ts issue-key`), HTTP clients to `/v1/*`, or import `createDiscordPlugin` from `cx-discord/plugin` for the cx-runtime plugin.
+Connect MCP clients to `https://bot.example.org/mcp` (OAuth 2.1 or a key from `/key`, `/signin`, or `cli.ts issue-key`), HTTP clients to `/v1/*`, or import `createDiscordPlugin` from `cx-discord/plugin`.
 
 ## Tools
 
@@ -37,7 +37,7 @@ Connect MCP clients to `https://bot.example.org/mcp` (OAuth 2.1 or a key from `/
 | `connections` | list replies, forwards, jump-URL citations, threads, and shared URLs |
 | `changes`     | list sharing, pause, and withdrawal events since a sequence number |
 
-`open` attaches inline images and refreshes expiring Discord CDN links on demand.
+`open` attaches inline images, audio, and video (up to 12 MB; larger files return a `resource_link` and download URL) and refreshes expiring Discord CDN links on demand.
 
 ```bash
 # search over HTTP with Discord operators
@@ -65,5 +65,5 @@ Under any policy, `/opt-out` erases a member's stored messages in that server un
 
 ## Docs
 
-- [`docs/usage.md`](docs/usage.md): refs, MCP tools, search operators, HTTP API, CLI, `bot.toml`, and cx-runtime plugin
+- [`docs/usage.md`](docs/usage.md): refs, MCP tools, search operators, HTTP API, CLI, and `bot.toml`
 - [`docs/access.md`](docs/access.md): policies, live permissions, sharing, forwards, deletes, auth, and slash commands

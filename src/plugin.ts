@@ -96,7 +96,7 @@ export interface DiscordPluginHandle {
 	open(
 		caller: CallerScope,
 		ref: string,
-		opts?: { before?: Snowflake; after?: Snowflake; around?: Snowflake; limit?: number; includeEdits?: boolean },
+		opts?: { before?: Snowflake; after?: Snowflake; around?: Snowflake; limit?: number; includeEdits?: boolean; fetchBytes?: boolean; skipIfLargerThanBytes?: number },
 	): ReturnType<PrivacyReader["openRef"]>;
 	search(
 		caller: CallerScope,

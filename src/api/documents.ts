@@ -1,4 +1,5 @@
 import type { ProjectedMessage } from "./gate.ts";
+import { isAudioContentType, isVideoContentType } from "./media.ts";
 
 export interface DocumentRenderOptions {
 	title: string;
@@ -104,12 +105,21 @@ export function messageBody(msg: ProjectedMessage): string[] {
 		if (att.voice) meta.push(att.duration_secs !== undefined ? `voice note ${formatDuration(att.duration_secs)}` : "voice note");
 		else if (att.duration_secs !== undefined) meta.push(formatDuration(att.duration_secs));
 		const metaStr = meta.length ? ` (${meta.join(", ")})` : "";
-		const refStr = att.ref ? ` [\`${att.ref}\`]` : "";
-		const urlStr = att.url ? ` — [file](${att.url})` : att.download_url ? ` — [file](${att.download_url})` : "";
+		const isAudio = isAudioContentType(att.content_type, att.filename);
+		const isVideo = !isAudio && isVideoContentType(att.content_type, att.filename);
 		const desc = att.description ? ` — alt: "${att.description}"` : "";
 		const vis = att.visual_description ? ` — visual: ${att.visual_description}` : "";
 		const tr = att.transcript ? ` — transcript: "${att.transcript}"` : "";
-		lines.push(`- Attachment: \`${att.filename}\`${metaStr}${refStr}${urlStr}${desc}${vis}${tr}`);
+		if (isAudio || isVideo) {
+			const label = isAudio ? "Audio" : "Video";
+			const openHint = att.ref ? ` — open \`${att.ref}\`` : "";
+			const dlStr = att.download_url ? ` ([download](${att.download_url}))` : att.url ? ` ([file](${att.url}))` : "";
+			lines.push(`- ${label}: \`${att.filename}\`${metaStr}${openHint}${dlStr}${desc}${tr}`);
+		} else {
+			const refStr = att.ref ? ` [\`${att.ref}\`]` : "";
+			const urlStr = att.url ? ` — [file](${att.url})` : att.download_url ? ` — [file](${att.download_url})` : "";
+			lines.push(`- Attachment: \`${att.filename}\`${metaStr}${refStr}${urlStr}${desc}${vis}${tr}`);
+		}
 	}
 
 	for (const emb of msg.embeds) {

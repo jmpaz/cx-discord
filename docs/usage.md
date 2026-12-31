@@ -19,7 +19,7 @@ discord:link-media:<channel>:<message>:<idx>
 ## MCP (`POST /mcp`)
 
 - **`list`**: servers, or channels and threads in `guild_id` with topics, tags, and counts.
-- **`open`**: channel, thread, message (with context and replies), attachment, embed media, or linked image. Supports `before`/`after`/`around`, `limit`, `include_edits: true`, `representation` (`"default"` up to 4 images, `"image"` up to 8 with link previews, `"text"` none), `images`, and `image_cursor`.
+- **`open`**: channel, thread, message (with context, replies, and inline media), attachment, embed media, or linked media. Returns images as MCP `image`, audio as MCP `audio`, and video as a binary MCP `resource` up to 12 MB (larger files return a `resource_link` and Range-capable download URL). Supports `before`/`after`/`around`, `limit`, `include_edits: true`, `representation` (`"default"`, `"image"` up to 8 with link previews, `"audio"`, `"video"`, `"text"` none), `images`, and `image_cursor`.
 - **`search`**: search one (`guild_id`) or all servers; `sort` is `"relevance"` (default with text), `"newest"` (default filter-only), or `"oldest"`.
 - **`range`**: resolve a range spec into chronological messages.
 - **`connections`**: replies, forwards, jump-URL citations, spawned threads, and shared-URL siblings (or topic refs, threads, and citations for a channel).

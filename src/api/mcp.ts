@@ -1,7 +1,17 @@
 import { VERSION } from "../bot/digest.ts";
 import type { HasMediaKind, SearchSortMode } from "../search-query.ts";
 import { formatChannelCountLabel, renderDocument } from "./documents.ts";
-import { isImageContentType, type McpImageContent } from "./media.ts";
+import {
+	isAudioContentType,
+	isImageContentType,
+	isVideoContentType,
+	MAX_INLINE_AUDIO_BYTES,
+	MAX_INLINE_MESSAGE_MEDIA_BYTES,
+	MAX_INLINE_VIDEO_BYTES,
+	normalizeMimeType,
+	type McpImageContent,
+	type McpMediaContent,
+} from "./media.ts";
 import { ApiError, msTimestampRange, type CallerScope, type PrivacyReader, type ProjectedChannel, type ProjectedMessage } from "./reading.ts";
 
 export const MCP_TOOLS = [
@@ -18,7 +28,7 @@ export const MCP_TOOLS = [
 	},
 	{
 		name: "open",
-		description: "Read messages and inline images in a channel/thread, open a specific message, or retrieve an attachment, embed image/video, or linked image directly by ref (discord:attachment:..., discord:embed-media:..., discord:link-media:..., discord:message:..., discord:channel:..., discord:thread:..., or Discord URL).",
+		description: "Read messages in a channel/thread, open a specific message (with inline images, audio, and video), or retrieve an attachment, embed media, or linked media directly by ref (discord:attachment:..., discord:embed-media:..., discord:link-media:..., discord:message:..., discord:channel:..., discord:thread:..., or Discord URL). Audio is returned as MCP audio content and video as a binary MCP resource up to 12 MB; larger files return a resource_link and download URL.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -30,7 +40,7 @@ export const MCP_TOOLS = [
 				around: { type: "string", description: "Pivot message snowflake ID." },
 				limit: { type: "number", description: "Maximum messages to return (1-200, default 50)." },
 				include_edits: { type: "boolean", description: "Include recorded edit history on messages." },
-				representation: { type: "string", enum: ["default", "image", "text"], description: "Use 'image' to include linked preview images (og:image) and up to 8 images, or 'text' to omit inline images." },
+				representation: { type: "string", enum: ["default", "image", "audio", "video", "text"], description: "Use 'image' to include linked preview images (og:image) and up to 8 images, 'audio' or 'video' to attach only that media kind on a message, or 'text' to omit inline media." },
 				images: { type: "number", description: "Maximum inline images to attach (0-8; defaults to 4 for document/message opens, 0 for json unless set)." },
 				image_cursor: { type: "string", description: "Continuation offset returned when a page carries more images than delivered." },
 				format: { type: "string", enum: ["document", "json"], description: "Return formatted transcript or structured JSON." },
@@ -152,6 +162,11 @@ type ImageCandidate =
 	};
 
 const MAX_INLINE_PAGE_IMAGE_BYTES = 10 * 1024 * 1024;
+const INLINE_MEDIA_LIMIT_LABEL = `${Math.round(MAX_INLINE_VIDEO_BYTES / (1024 * 1024))} MB`;
+
+function formatSizeMb(bytes: number): string {
+	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function parseImageCursor(raw: unknown): number {
 	if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) return raw;
@@ -287,6 +302,79 @@ export class McpHandler {
 		return { blocks, footer: lines.join("\n") };
 	}
 
+	private async attachInlineMessageAudioVideo(
+		caller: CallerScope,
+		message: ProjectedMessage,
+		representation: string,
+	): Promise<{ blocks: McpMediaContent[]; notes: string[] }> {
+		if (representation === "text" || representation === "image" || message.redacted || message.deleted) {
+			return { blocks: [], notes: [] };
+		}
+		const wantAudio = representation === "default" || representation === "audio";
+		const wantVideo = representation === "default" || representation === "video";
+		const blocks: McpMediaContent[] = [];
+		const notes: string[] = [];
+		let totalBytes = 0;
+
+		for (const att of message.attachments) {
+			const isAudio = isAudioContentType(att.content_type, att.filename);
+			const isVideo = !isAudio && isVideoContentType(att.content_type, att.filename);
+			if ((isAudio && !wantAudio) || (isVideo && !wantVideo) || (!isAudio && !isVideo)) continue;
+			const attRef = att.ref ?? `discord:attachment:${message.channel_id}:${message.id}:${att.id}`;
+			const limit = isAudio ? MAX_INLINE_AUDIO_BYTES : MAX_INLINE_VIDEO_BYTES;
+			const remainingBudget = Math.max(0, MAX_INLINE_MESSAGE_MEDIA_BYTES - totalBytes);
+			const effectiveLimit = Math.min(limit, remainingBudget);
+
+			if (effectiveLimit <= 0 || (att.size !== undefined && att.size > effectiveLimit)) {
+				const sizeText = att.size !== undefined ? formatSizeMb(att.size) : "unknown size";
+				const dl = att.download_url ?? att.url;
+				const reason = att.size !== undefined && att.size > limit
+					? `exceeds the ${INLINE_MEDIA_LIMIT_LABEL} inline MCP limit`
+					: `exceeds this message's remaining inline MCP budget`;
+				notes.push(`[${isAudio ? "Audio" : "Video"} \`${att.filename}\` (\`${attRef}\`, ${sizeText}) not inlined: ${reason}.${dl ? ` Download: ${dl}` : ""}]`);
+				if (dl) {
+					blocks.push(this.reader.media.toMcpResourceLink({
+						uri: dl,
+						name: att.filename,
+						mimeType: normalizeMimeType(att.content_type, att.filename),
+						description: `${isAudio ? "Audio" : "Video"} attachment (${sizeText}); ${reason}`,
+					}));
+				}
+				continue;
+			}
+
+			const opened = await this.reader.openAttachment(caller, message.channel_id, message.id, att.id, {
+				fetchBytes: true,
+				skipIfLargerThanBytes: effectiveLimit,
+			});
+			if (opened.tooLargeBytes !== undefined || !opened.media) {
+				const sizeText = formatSizeMb(opened.tooLargeBytes ?? att.size ?? effectiveLimit + 1);
+				const dl = opened.attachment.download_url ?? opened.attachment.url;
+				notes.push(`[${isAudio ? "Audio" : "Video"} \`${att.filename}\` (\`${attRef}\`, ${sizeText}) not inlined: exceeds the ${INLINE_MEDIA_LIMIT_LABEL} inline MCP limit.${dl ? ` Download: ${dl}` : ""}]`);
+				if (dl) {
+					blocks.push(this.reader.media.toMcpResourceLink({
+						uri: dl,
+						name: att.filename,
+						mimeType: normalizeMimeType(att.content_type, att.filename),
+						description: `${isAudio ? "Audio" : "Video"} attachment (${sizeText}); exceeds ${INLINE_MEDIA_LIMIT_LABEL} inline MCP limit`,
+					}));
+				}
+				continue;
+			}
+
+			const mediaBlock = isAudio
+				? this.reader.media.toMcpAudioBlock(opened.media.bytes, opened.media.contentType, att.filename)
+				: this.reader.media.toMcpVideoResourceBlock(attRef, opened.media.bytes, opened.media.contentType, att.filename);
+			if (mediaBlock) {
+				totalBytes += opened.media.bytes.byteLength;
+				blocks.push(mediaBlock);
+				notes.push(`[Attached ${isAudio ? "audio" : "video"}: ${att.filename} (\`${attRef}\`, ${opened.media.contentType}, ${opened.media.bytes.byteLength} bytes)]`);
+			}
+		}
+
+		return { blocks, notes };
+	}
+
 	async handle(caller: CallerScope, body: unknown): Promise<{ status: number; body: Record<string, unknown> | null }> {
 		if (!body || typeof body !== "object") {
 			return { status: 400, body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } } };
@@ -388,29 +476,37 @@ export class McpHandler {
 				const imageCursor = parseImageCursor(args.image_cursor);
 
 				const resolveImageCap = (defaultWhenDoc: number): number => {
-					if (representation === "text") return 0;
+					if (representation === "text" || representation === "audio" || representation === "video") return 0;
 					if (explicitImages !== null) return explicitImages;
 					if (representation === "image") return 8;
 					return format === "json" ? 0 : defaultWhenDoc;
 				};
 
-				const finishOpenWithImages = async (
+				const finishOpenWithMedia = async (
 					text: string,
 					structured: unknown,
 					messages: ProjectedMessage[],
 					defaultWhenDoc: number,
 					newestFirst: boolean,
+					singleMessage?: ProjectedMessage,
 				) => {
 					const maxImages = resolveImageCap(defaultWhenDoc);
-					const { blocks, footer } = await this.attachInlineImages(messages, {
+					const { blocks: imageBlocks, footer: imageFooter } = await this.attachInlineImages(messages, {
 						maxImages,
 						offset: imageCursor,
 						includeLinked: representation === "image",
 						newestFirst,
 					});
-					if (blocks.length > 0) {
-						const outText = format === "json" ? text : (footer ? `${text}\n\n${footer}` : text);
-						return { content: [{ type: "text", text: outText }, ...blocks] };
+					const av = singleMessage
+						? await this.attachInlineMessageAudioVideo(caller, singleMessage, representation)
+						: { blocks: [] as McpMediaContent[], notes: [] as string[] };
+					const allBlocks: McpMediaContent[] = [...imageBlocks, ...av.blocks];
+					const footers = [imageFooter, ...av.notes].filter((s): s is string => Boolean(s));
+					if (allBlocks.length > 0 || footers.length > 0) {
+						const outText = format === "json" ? text : (footers.length ? `${text}\n\n${footers.join("\n")}` : text);
+						return allBlocks.length > 0
+							? { content: [{ type: "text", text: outText }, ...allBlocks] }
+							: { content: [{ type: "text", text: outText }], structuredContent: structured };
 					}
 					return { content: [{ type: "text", text }], structuredContent: structured };
 				};
@@ -422,71 +518,148 @@ export class McpHandler {
 						around: typeof args.around === "string" ? args.around : undefined,
 						limit: typeof args.limit === "number" ? args.limit : undefined,
 						includeEdits,
+						fetchBytes: representation !== "text",
+						skipIfLargerThanBytes: Math.max(MAX_INLINE_AUDIO_BYTES, MAX_INLINE_VIDEO_BYTES),
 					});
 					if (opened.kind === "attachment") {
-						const { attachment, message, channel, guildName, media } = opened.data;
-						const imgBlock = media && representation !== "text"
-							? this.reader.media.toMcpImageBlock(media.bytes, media.contentType, attachment.filename)
-							: null;
+						const { attachment, message, channel, guildName, media, tooLargeBytes } = opened.data;
+						const attRef = attachment.ref ?? ref;
+						const mime = normalizeMimeType(media?.contentType ?? attachment.content_type, attachment.filename);
+						const isImage = isImageContentType(mime, attachment.filename);
+						const isAudio = !isImage && isAudioContentType(mime, attachment.filename);
+						const isVideo = !isImage && !isAudio && isVideoContentType(mime, attachment.filename);
+						let mediaBlock: McpMediaContent | null = null;
+						let deliveredKind: "image" | "audio" | "video" | null = null;
+						let inlineSkippedReason: "too_large" | "text_only" | null = representation === "text" ? "text_only" : null;
+						const inlineLimit = isAudio ? MAX_INLINE_AUDIO_BYTES : isVideo ? MAX_INLINE_VIDEO_BYTES : null;
+
+						if (representation !== "text" && media) {
+							if (isImage) {
+								mediaBlock = this.reader.media.toMcpImageBlock(media.bytes, media.contentType, attachment.filename);
+								if (mediaBlock) deliveredKind = "image";
+							} else if (isAudio) {
+								mediaBlock = this.reader.media.toMcpAudioBlock(media.bytes, media.contentType, attachment.filename);
+								if (mediaBlock) deliveredKind = "audio";
+								else if (media.bytes.byteLength > MAX_INLINE_AUDIO_BYTES) inlineSkippedReason = "too_large";
+							} else if (isVideo) {
+								mediaBlock = this.reader.media.toMcpVideoResourceBlock(attRef, media.bytes, media.contentType, attachment.filename);
+								if (mediaBlock) deliveredKind = "video";
+								else if (media.bytes.byteLength > MAX_INLINE_VIDEO_BYTES) inlineSkippedReason = "too_large";
+							}
+						} else if (representation !== "text" && tooLargeBytes !== undefined) {
+							inlineSkippedReason = "too_large";
+						}
+
+						const downloadTarget = attachment.download_url ?? attachment.url ?? null;
+						let fallbackLink: McpMediaContent | null = null;
+						if (inlineSkippedReason === "too_large" && downloadTarget) {
+							const sizeLabel = formatSizeMb(tooLargeBytes ?? media?.bytes.byteLength ?? attachment.size ?? (inlineLimit ?? MAX_INLINE_VIDEO_BYTES) + 1);
+							fallbackLink = this.reader.media.toMcpResourceLink({
+								uri: downloadTarget,
+								name: attachment.filename,
+								mimeType: mime,
+								description: `${isAudio ? "Audio" : isVideo ? "Video" : "Media"} attachment (${sizeLabel}); exceeds ${INLINE_MEDIA_LIMIT_LABEL} inline MCP limit`,
+							});
+						}
+
+						const byteSize = media?.bytes.byteLength ?? tooLargeBytes ?? attachment.size ?? null;
 						const summaryLines = [
 							`# Attachment: ${attachment.filename}`,
-							`Ref: \`${attachment.ref ?? ref}\``,
+							`Ref: \`${attRef}\``,
 							`Place: ${guildName} / ${channel.place ?? `#${channel.name}`} (\`${message.ref}\`)`,
 							`Author: ${message.author?.display ?? message.author?.username ?? "unknown"} · ${message.timestamp}`,
-							`Type: ${media?.contentType ?? attachment.content_type ?? "unknown"}${attachment.width && attachment.height ? ` (${attachment.width}×${attachment.height})` : ""}${media?.bytes ? ` · ${media.bytes.byteLength} bytes` : ""}`,
+							`Type: ${mime}${attachment.width && attachment.height ? ` (${attachment.width}×${attachment.height})` : ""}${byteSize !== null ? ` · ${byteSize} bytes` : ""}`,
+							...(inlineSkippedReason === "too_large"
+								? [`Inline delivery skipped: file is ${formatSizeMb(byteSize ?? 0)}, which exceeds the ${INLINE_MEDIA_LIMIT_LABEL} inline MCP limit.${downloadTarget ? ` Fetch directly via ${downloadTarget} (Range supported).` : ""}`]
+								: []),
 							...(attachment.description ? [`Alt text: ${attachment.description}`] : []),
 							...(attachment.visual_description ? [`Visual description: ${attachment.visual_description}`] : []),
 							...(attachment.visual_layout ? [`${attachment.visual_layout}`] : []),
 							...(attachment.transcript ? [`Transcript: ${attachment.transcript}`] : []),
 							...(attachment.url ? [`URL: ${attachment.url}`] : []),
 							...(attachment.download_url ? [`Authenticated download: ${attachment.download_url}`] : []),
-							...(media?.localPath ? [`Local cached file: ${media.localPath}`] : []),
 						];
 						const structured = {
 							attachment,
 							message_ref: message.ref,
 							channel_ref: channel.ref,
 							guild_name: guildName,
-							content_type: media?.contentType ?? attachment.content_type ?? null,
-							byte_size: media?.bytes.byteLength ?? attachment.size ?? null,
+							content_type: mime,
+							byte_size: byteSize,
 							url: attachment.url ?? null,
 							download_url: attachment.download_url ?? null,
-							local_path: media?.localPath ?? null,
-							image_delivered: Boolean(imgBlock),
+							delivered_media_kind: deliveredKind,
+							image_delivered: deliveredKind === "image",
+							audio_delivered: deliveredKind === "audio",
+							video_delivered: deliveredKind === "video",
+							...(inlineSkippedReason ? { inline_skipped_reason: inlineSkippedReason } : {}),
+							...(inlineSkippedReason === "too_large" && inlineLimit ? { inline_limit_bytes: inlineLimit } : {}),
 						};
 						const text = format === "json" ? JSON.stringify(structured, null, 2) : summaryLines.join("\n");
-						if (imgBlock) return { content: [{ type: "text", text }, imgBlock] };
+						if (mediaBlock) return { content: [{ type: "text", text }, mediaBlock] };
+						if (fallbackLink) return { content: [{ type: "text", text }, fallbackLink] };
 						return { content: [{ type: "text", text }], structuredContent: structured };
 					}
 					if (opened.kind === "media") {
 						const { ref: mediaRef, sourceUrl, message, channel, guildName, media } = opened.data;
-						const imgBlock = representation !== "text"
-							? this.reader.media.toMcpImageBlock(media.bytes, media.contentType)
+						const mime = normalizeMimeType(media.contentType);
+						let mediaBlock: McpMediaContent | null = null;
+						let deliveredKind: "image" | "audio" | "video" | null = null;
+						let inlineSkippedReason: "too_large" | "text_only" | null = representation === "text" ? "text_only" : null;
+						if (representation !== "text") {
+							if (isImageContentType(mime)) {
+								mediaBlock = this.reader.media.toMcpImageBlock(media.bytes, media.contentType);
+								if (mediaBlock) deliveredKind = "image";
+							} else if (isAudioContentType(mime)) {
+								mediaBlock = this.reader.media.toMcpAudioBlock(media.bytes, media.contentType);
+								if (mediaBlock) deliveredKind = "audio";
+								else if (media.bytes.byteLength > MAX_INLINE_AUDIO_BYTES) inlineSkippedReason = "too_large";
+							} else if (isVideoContentType(mime)) {
+								mediaBlock = this.reader.media.toMcpVideoResourceBlock(mediaRef, media.bytes, media.contentType);
+								if (mediaBlock) deliveredKind = "video";
+								else if (media.bytes.byteLength > MAX_INLINE_VIDEO_BYTES) inlineSkippedReason = "too_large";
+							}
+						}
+						const fallbackLink = inlineSkippedReason === "too_large"
+							? this.reader.media.toMcpResourceLink({
+								uri: media.resolvedUrl || sourceUrl,
+								name: mediaRef,
+								mimeType: mime,
+								description: `Linked media (${formatSizeMb(media.bytes.byteLength)}); exceeds ${INLINE_MEDIA_LIMIT_LABEL} inline MCP limit`,
+							})
 							: null;
 						const summaryLines = [
 							`# Linked Media`,
 							`Ref: \`${mediaRef}\``,
 							`Place: ${guildName} / ${channel.place ?? `#${channel.name}`} (\`${message.ref}\`)`,
 							`Source URL: ${sourceUrl}`,
-							...(media.resolvedUrl !== sourceUrl ? [`Resolved image URL: ${media.resolvedUrl}`] : []),
-							`Type: ${media.contentType} · ${media.bytes.byteLength} bytes`,
+							...(media.resolvedUrl !== sourceUrl ? [`Resolved URL: ${media.resolvedUrl}`] : []),
+							`Type: ${mime} · ${media.bytes.byteLength} bytes`,
+							...(inlineSkippedReason === "too_large"
+								? [`Inline delivery skipped: file is ${formatSizeMb(media.bytes.byteLength)}, which exceeds the ${INLINE_MEDIA_LIMIT_LABEL} inline MCP limit.`]
+								: []),
 						];
 						const structured = {
 							ref: mediaRef,
 							source_url: sourceUrl,
 							resolved_url: media.resolvedUrl,
-							content_type: media.contentType,
+							content_type: mime,
 							byte_size: media.bytes.byteLength,
 							message_ref: message.ref,
-							image_delivered: Boolean(imgBlock),
+							delivered_media_kind: deliveredKind,
+							image_delivered: deliveredKind === "image",
+							audio_delivered: deliveredKind === "audio",
+							video_delivered: deliveredKind === "video",
+							...(inlineSkippedReason ? { inline_skipped_reason: inlineSkippedReason } : {}),
 						};
 						const text = format === "json" ? JSON.stringify(structured, null, 2) : summaryLines.join("\n");
-						if (imgBlock) return { content: [{ type: "text", text }, imgBlock] };
+						if (mediaBlock) return { content: [{ type: "text", text }, mediaBlock] };
+						if (fallbackLink) return { content: [{ type: "text", text }, fallbackLink] };
 						return { content: [{ type: "text", text }], structuredContent: structured };
 					}
 					if (opened.kind === "message") {
 						const text = format === "json" ? JSON.stringify(opened.data, null, 2) : opened.data.reading.lines.join("\n");
-						return finishOpenWithImages(text, opened.data, [opened.data.message], 4, false);
+						return finishOpenWithMedia(text, opened.data, [opened.data.message], 4, false, opened.data.message);
 					}
 					if (opened.kind === "guild") {
 						const lines = [
@@ -510,7 +683,7 @@ export class McpHandler {
 									messageCountComplete: res.channel.message_count_complete,
 									totalMessageCount: res.channel.total_message_count,
 								});
-					return finishOpenWithImages(text, res, res.messages, 4, true);
+					return finishOpenWithMedia(text, res, res.messages, 4, true);
 				}
 
 				const channelId = String(args.channel_id ?? "");
@@ -519,7 +692,7 @@ export class McpHandler {
 				if (messageId) {
 					const opened = await this.reader.openMessage(caller, channelId, messageId, { includeEdits });
 					const text = format === "json" ? JSON.stringify(opened, null, 2) : opened.reading.lines.join("\n");
-					return finishOpenWithImages(text, opened, [opened.message], 4, false);
+					return finishOpenWithMedia(text, opened, [opened.message], 4, false, opened.message);
 				}
 				const res = await this.reader.readMessages(caller, channelId, {
 					before: typeof args.before === "string" ? args.before : undefined,
@@ -542,7 +715,7 @@ export class McpHandler {
 								messageCountComplete: res.channel.message_count_complete,
 								totalMessageCount: res.channel.total_message_count,
 							});
-				return finishOpenWithImages(text, res, res.messages, 4, true);
+				return finishOpenWithMedia(text, res, res.messages, 4, true);
 			}
 			case "search": {
 				const guildId = typeof args.guild_id === "string" && args.guild_id.trim() ? args.guild_id.trim() : undefined;

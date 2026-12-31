@@ -734,4 +734,197 @@ echo '{"version":1,"revision":"cli-rev-layout","model":"cli-model","text":"CLI D
 		const identical = await runScenario("identical");
 		expect(identical).toEqual({ calls: 1, secondDoneFirst: false, oldHits: 1, freshHits: 0, secondDesc: "kingfisher" });
 	});
+
+	test("MCP serves audio as audio block, video as binary resource, oversized media as resource_link without local_path, and enforces permissions", async () => {
+		const guildId = "291000000000000099";
+		const ownerId = "400000000000000099";
+		const outsiderId = "400000000000000098";
+		const chId = "391000000000000099";
+		const oggMsgId = "591000000000000001";
+		const oggAttId = "691000000000000001";
+		const movMsgId = "591000000000000002";
+		const movAttId = "691000000000000002";
+		const bigMsgId = "591000000000000003";
+		const bigAttId = "691000000000000003";
+
+		const fakeOgg = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x01, 0x02]);
+		const fakeMov = new Uint8Array([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20]);
+		const oggUrl = `https://cdn.discordapp.com/attachments/${chId}/${oggAttId}/voice-message.ogg`;
+		const movUrl = `https://cdn.discordapp.com/attachments/${chId}/${movAttId}/clip.mov`;
+		const bigUrl = `https://cdn.discordapp.com/attachments/${chId}/${bigAttId}/long-capture.mp4`;
+
+		const fake = new FakeDiscord();
+		fake.addUser({ id: ownerId, username: "owner", global_name: "Owner" });
+		fake.addUser({ id: outsiderId, username: "outsider", global_name: "Outsider" });
+		fake.addGuild({ id: guildId, name: "Media MCP Guild", ownerId });
+		fake.addRole(guildId, { id: guildId, name: "@everyone", permissions: Perm.VIEW_CHANNEL | Perm.READ_MESSAGE_HISTORY, position: 0 });
+		fake.addMember(guildId, ownerId, []);
+		fake.addChannel({ id: chId, guild_id: guildId, type: ChannelType.GUILD_TEXT, name: "recordings", permission_overwrites: [] });
+
+		let describerCalls = 0;
+		const dir = mkdtempSync(join(tmpdir(), "cx-discord-mcp-av-"));
+		const dbPath = join(dir, "discord.db");
+		const plugin = createDiscordPlugin({
+			dbPath,
+			botToken: fake.botToken,
+			applicationId: fake.applicationId,
+			discordApiBase: "https://discord.com/api/v10",
+			publicUrl: "https://bot.example.test",
+			personalGuildIds: [guildId],
+			describer: {
+				async describe() {
+					describerCalls++;
+					return { description: "should not run for audio or video" };
+				},
+			},
+			fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+				const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+				if (raw.startsWith("https://discord.com/api/v10")) {
+					if (raw.endsWith("/attachments/refresh-urls") && init?.method === "POST") {
+						const body = JSON.parse(String(init.body ?? "{}")) as { attachment_urls?: string[] };
+						const refreshed_urls = (body.attachment_urls ?? []).map((u) => ({
+							original: u,
+							refreshed: `${u}?ex=7fffffff&is=67000000&hm=ok`,
+						}));
+						return new Response(JSON.stringify({ refreshed_urls }), { status: 200, headers: { "content-type": "application/json" } });
+					}
+					return fake.fetchImpl(input, init);
+				}
+				if (raw.startsWith(oggUrl)) return new Response(fakeOgg, { status: 200, headers: { "content-type": "audio/ogg" } });
+				if (raw.startsWith(movUrl)) return new Response(fakeMov, { status: 200, headers: { "content-type": "video/quicktime" } });
+				if (raw.startsWith(bigUrl)) return new Response(new Uint8Array(16), { status: 200, headers: { "content-type": "video/mp4", "content-length": String(18 * 1024 * 1024) } });
+				return new Response("not found", { status: 404 });
+			}) as unknown as typeof fetch,
+		});
+
+		try {
+			plugin.control.ensureGuildControl({
+				guildId,
+				policy: { ...policyForMode("personal"), ownerGrant: createManifestOwnerGrant("test_av_personal") },
+				name: "Media MCP Guild",
+				ownerId,
+			});
+			plugin.control.setConfirmedChannels(guildId, [chId]);
+			plugin.control.appendWireEvents({ id: "test:av", kind: "bot_gateway", mode: "live" }, [
+				{ kind: "channel_upsert", id: chId, guild_id: guildId, channel_type: ChannelType.GUILD_TEXT, name: "recordings", observed_at_ms: 1000 },
+				{
+					kind: "message_upsert",
+					id: oggMsgId,
+					channel_id: chId,
+					guild_id: guildId,
+					author_id: ownerId,
+					message_type: 0,
+					sent_at_ms: 2000,
+					content: "",
+					attachments: [{ id: oggAttId, filename: "voice-message.ogg", content_type: "audio/ogg", size: fakeOgg.byteLength, duration_secs: 42, voice: true, url: oggUrl }],
+					observed_at_ms: 2000,
+				},
+				{
+					kind: "message_upsert",
+					id: movMsgId,
+					channel_id: chId,
+					guild_id: guildId,
+					author_id: ownerId,
+					message_type: 0,
+					sent_at_ms: 3000,
+					content: "quick demo clip",
+					attachments: [{ id: movAttId, filename: "clip.mov", content_type: "video/quicktime", size: fakeMov.byteLength, url: movUrl }],
+					observed_at_ms: 3000,
+				},
+				{
+					kind: "message_upsert",
+					id: bigMsgId,
+					channel_id: chId,
+					guild_id: guildId,
+					author_id: ownerId,
+					message_type: 0,
+					sent_at_ms: 4000,
+					content: "large recording",
+					attachments: [{ id: bigAttId, filename: "long-capture.mp4", content_type: "video/mp4", size: 18 * 1024 * 1024, url: bigUrl }],
+					observed_at_ms: 4000,
+				},
+			]);
+
+			const owner = { userId: ownerId, guildId };
+			const oggRef = `discord:attachment:${chId}:${oggMsgId}:${oggAttId}`;
+			const movRef = `discord:attachment:${chId}:${movMsgId}:${movAttId}`;
+			const bigRef = `discord:attachment:${chId}:${bigMsgId}:${bigAttId}`;
+			const callOpen = async (caller: { userId: string; guildId: string }, args: Record<string, unknown>) => {
+				const raw = (await plugin.callMcpTool(caller, "open", args)) as { result: { isError?: boolean; content: Array<Record<string, unknown>> } };
+				return raw.result;
+			};
+
+			// 1. Channel listing makes it plain how to open audio and video without inlining bytes
+			const chRes = await callOpen(owner, { ref: `discord:channel:${chId}` });
+			expect(chRes.content).toHaveLength(1);
+			const chText = String(chRes.content[0]!.text);
+			expect(chText).toContain(`Audio: \`voice-message.ogg\``);
+			expect(chText).toContain(`open \`${oggRef}\``);
+			expect(chText).toContain(`Video: \`clip.mov\``);
+			expect(chText).toContain(`open \`${movRef}\``);
+
+			// 2. Direct attachment open returns native MCP audio block with exact bytes and zero local_path
+			const oggRes = await callOpen(owner, { ref: oggRef, format: "json" });
+			expect(String(oggRes.content[0]!.text)).not.toContain("local_path");
+			expect(String(oggRes.content[0]!.text)).not.toContain("Local cached file");
+			const audioBlock = oggRes.content.find((c) => c.type === "audio");
+			expect(audioBlock).toEqual({
+				type: "audio",
+				mimeType: "audio/ogg",
+				data: Buffer.from(fakeOgg).toString("base64"),
+			});
+
+			// 3. Direct video attachment open returns native MCP binary resource block with exact bytes
+			const movRes = await callOpen(owner, { ref: movRef });
+			expect(String(movRes.content[0]!.text)).not.toContain("Local cached file");
+			const videoBlock = movRes.content.find((c) => c.type === "resource");
+			expect(videoBlock).toEqual({
+				type: "resource",
+				resource: {
+					uri: movRef,
+					mimeType: "video/quicktime",
+					blob: Buffer.from(fakeMov).toString("base64"),
+				},
+			});
+
+			// 4. Opening a message directly attaches its audio / video inline (and representation=text omits bytes)
+			const msgOggRes = await callOpen(owner, { ref: `discord:message:${chId}:${oggMsgId}` });
+			expect(msgOggRes.content.find((c) => c.type === "audio")).toEqual({
+				type: "audio",
+				mimeType: "audio/ogg",
+				data: Buffer.from(fakeOgg).toString("base64"),
+			});
+			const msgMovRes = await callOpen(owner, { ref: `discord:message:${chId}:${movMsgId}` });
+			expect(msgMovRes.content.find((c) => c.type === "resource")).toEqual({
+				type: "resource",
+				resource: {
+					uri: movRef,
+					mimeType: "video/quicktime",
+					blob: Buffer.from(fakeMov).toString("base64"),
+				},
+			});
+			const msgTextOnly = await callOpen(owner, { ref: `discord:message:${chId}:${oggMsgId}`, representation: "text" });
+			expect(msgTextOnly.content.every((c) => c.type === "text")).toBeTrue();
+
+			// 5. Oversized video (>12 MB) does not fail silently: returns explicit notice + resource_link
+			const bigRes = await callOpen(owner, { ref: bigRef });
+			expect(String(bigRes.content[0]!.text)).toContain("exceeds the 12 MB inline MCP limit");
+			expect(bigRes.content.find((c) => c.type === "resource_link")).toMatchObject({
+				type: "resource_link",
+				name: "long-capture.mp4",
+				mimeType: "video/mp4",
+			});
+
+			// 6. Describer never runs on audio or video
+			expect(describerCalls).toBe(0);
+
+			// 7. Same access checks as text apply to audio/video bytes (non-member denied)
+			const denied = await callOpen({ userId: outsiderId, guildId }, { ref: oggRef });
+			expect(denied.isError).toBeTrue();
+			expect(denied.content.some((c) => c.type === "audio")).toBeFalse();
+		} finally {
+			plugin.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
